@@ -1,0 +1,290 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/bot/fisch app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'bot.fisch'
+            compileSdk 35
+            defaultConfig { applicationId 'bot.fisch'; minSdk 29; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <application android:label="Fisch Helper">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Capture" android:foregroundServiceType="mediaProjection"/>
+              <service android:name=".Bot" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/bot"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/bot.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:canPerformGestures="true"/>
+          EOF
+          cat > app/src/main/java/bot/fisch/Main.java <<'EOF'
+          package bot.fisch;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          public class Main extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(40, 80, 40, 40);
+              Button a = new Button(this), c = new Button(this);
+              a.setText("1. Turn on accessibility");
+              a.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+              c.setText("2. Allow screen capture");
+              c.setOnClickListener(v -> startActivityForResult(
+                  getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1));
+              l.addView(a); l.addView(c);
+              setContentView(l);
+            }
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (res == RESULT_OK)
+                startForegroundService(new Intent(this, Capture.class).putExtra("res", res).putExtra("data", data));
+            }
+          }
+          EOF
+          cat > app/src/main/java/bot/fisch/Capture.java <<'EOF'
+          package bot.fisch;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.hardware.display.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.WindowManager;
+          public class Capture extends Service {
+            static Capture me;
+            MediaProjection mp; VirtualDisplay vd; ImageReader reader; Bitmap last;
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int f, int id) {
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("c", "Capture", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "c").setContentTitle("Fisch Helper")
+                  .setSmallIcon(android.R.drawable.ic_menu_view).build());
+              mp = getSystemService(MediaProjectionManager.class)
+                  .getMediaProjection(i.getIntExtra("res", 0), i.getParcelableExtra("data"));
+              mp.registerCallback(new MediaProjection.Callback() {
+                public void onStop() { me = null; stopSelf(); }
+              }, new Handler(Looper.getMainLooper()));
+              vd = null; me = this;
+              return START_NOT_STICKY;
+            }
+            synchronized Bitmap frame() {
+              DisplayMetrics m = new DisplayMetrics();
+              getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);
+              if (reader == null || vd == null || reader.getWidth() != m.widthPixels) {
+                reader = ImageReader.newInstance(m.widthPixels, m.heightPixels, PixelFormat.RGBA_8888, 2);
+                if (vd == null) vd = mp.createVirtualDisplay("s", m.widthPixels, m.heightPixels, m.densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+                else { vd.resize(m.widthPixels, m.heightPixels, m.densityDpi); vd.setSurface(reader.getSurface()); }
+                last = null;
+              }
+              try (Image img = reader.acquireLatestImage()) {
+                if (img != null) {
+                  Image.Plane p = img.getPlanes()[0];
+                  Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), img.getHeight(), Bitmap.Config.ARGB_8888);
+                  b.copyPixelsFromBuffer(p.getBuffer());
+                  last = Bitmap.createBitmap(b, 0, 0, img.getWidth(), img.getHeight());
+                }
+              }
+              return last;
+            }
+          }
+          EOF
+          cat > app/src/main/java/bot/fisch/Bot.java <<'EOF'
+          package bot.fisch;
+          import android.accessibilityservice.*;
+          import android.content.SharedPreferences;
+          import android.graphics.*;
+          import android.os.*;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.*;
+          public class Bot extends AccessibilityService {
+            final Handler ui = new Handler(Looper.getMainLooper());
+            WindowManager wm; LinearLayout panel; SharedPreferences cfg;
+            volatile boolean run, want;
+            GestureDescription.StrokeDescription stroke; boolean busy; float tapX, tapY, endX;
+
+            protected void onServiceConnected() {
+              wm = getSystemService(WindowManager.class);
+              cfg = getSharedPreferences("cfg", 0);
+              panel = new LinearLayout(this);
+              Button set = new Button(this), go = new Button(this);
+              set.setText("Setup"); go.setText("Start");
+              set.setOnClickListener(v -> { run = false; go.setText("Start"); setup(); });
+              go.setOnClickListener(v -> {
+                if (Capture.me == null) { say("Allow screen capture in the app first"); return; }
+                if (!cfg.contains("bar")) { say("Do Setup first"); return; }
+                run = !run;
+                go.setText(run ? "Stop" : "Start");
+                if (run) new Thread(this::loop).start();
+              });
+              panel.addView(set); panel.addView(go);
+              WindowManager.LayoutParams p = params(-2, -2);
+              p.gravity = Gravity.TOP | Gravity.LEFT;
+              wm.addView(panel, p);
+            }
+            WindowManager.LayoutParams params(int w, int h) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                      | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT);
+              if (Build.VERSION.SDK_INT >= 30)
+                p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+              return p;
+            }
+            void say(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+            void setup() {
+              Bitmap shot = Capture.me == null ? null : Capture.me.frame();
+              if (shot == null) { say("No picture yet. Allow capture, then try again"); return; }
+              ImageView v = new ImageView(this);
+              v.setImageBitmap(shot);
+              v.setScaleType(ImageView.ScaleType.FIT_XY);
+              int[] pts = new int[8]; int[] n = {0};
+              say("Tap TOP LEFT of the reel bar");
+              v.setOnTouchListener((view, e) -> {
+                if (e.getAction() != MotionEvent.ACTION_DOWN) return true;
+                int x = Math.max(0, Math.min(shot.getWidth() - 1, (int) e.getRawX()));
+                int y = Math.max(0, Math.min(shot.getHeight() - 1, (int) e.getRawY()));
+                pts[n[0] * 2] = x; pts[n[0] * 2 + 1] = y;
+                n[0]++;
+                if (n[0] == 1) say("Tap BOTTOM RIGHT of the reel bar");
+                if (n[0] == 2) say("Tap the FISH marker");
+                if (n[0] == 3) say("Tap YOUR bar");
+                if (n[0] == 4) {
+                  cfg.edit().putInt("l", pts[0]).putInt("t", pts[1]).putInt("r", pts[2]).putInt("b", pts[3])
+                      .putInt("fish", shot.getPixel(pts[4], pts[5])).putInt("bar", shot.getPixel(pts[6], pts[7])).apply();
+                  wm.removeView(view);
+                  say("Saved");
+                }
+                return true;
+              });
+              wm.addView(v, params(-1, -1));
+            }
+
+            static boolean near(int a, int b) {
+              return Math.abs(Color.red(a) - Color.red(b)) < 26 && Math.abs(Color.green(a) - Color.green(b)) < 26
+                  && Math.abs(Color.blue(a) - Color.blue(b)) < 26;
+            }
+
+            void loop() {
+              int l = cfg.getInt("l", 0), t = cfg.getInt("t", 0), w = cfg.getInt("r", 0) - l, h = cfg.getInt("b", 0) - t;
+              int fishC = cfg.getInt("fish", 0), barC = cfg.getInt("bar", 0);
+              long nextCast = 0, seen = 0, then = 0;
+              float lastFish = -1, lastBar = -1, fv = 0, bv = 0;
+              while (run && Capture.me != null && w > 0 && h > 0) {
+                Bitmap s = Capture.me.frame();
+                long now = SystemClock.uptimeMillis();
+                if (s == null || l + w > s.getWidth() || t + h > s.getHeight()) { SystemClock.sleep(50); continue; }
+                tapX = s.getWidth() * 0.75f; tapY = s.getHeight() * 0.5f;
+                int[] px = new int[w * h];
+                s.getPixels(px, 0, w, l, t, w, h);
+                int fishSum = 0, fishN = 0, start = -1, end = -1, bestW = (int) (w * 0.05f);
+                float bar = -1;
+                for (int x = 0; x < w; x++) {
+                  int f = 0, b = 0;
+                  for (int y = 0; y < h; y++) {
+                    if (near(px[y * w + x], fishC)) f++;
+                    if (near(px[y * w + x], barC)) b++;
+                  }
+                  if (f > h * 0.4f) { fishSum += x; fishN++; }
+                  if (b > h * 0.4f) {
+                    if (start < 0 || x - end > w * 0.04f) start = x;
+                    end = x;
+                    if (end - start > bestW) { bestW = end - start; bar = (start + end) / 2f; }
+                  }
+                }
+                if (bar < 0) bar = lastBar;
+                if (fishN == 0 || bar < 0) {
+                  if (now - seen > 300) {
+                    press(false); lastFish = lastBar = -1; fv = bv = 0;
+                    if (now >= nextCast) {
+                      press(true); SystemClock.sleep(1000); press(false);
+                      nextCast = SystemClock.uptimeMillis() + 45000;
+                    }
+                  }
+                } else {
+                  float fish = (float) fishSum / fishN;
+                  if (lastFish >= 0) {
+                    float dt = Math.max(now - then, 1) / 1000f;
+                    fv = 0.6f * fv + 0.4f * (fish - lastFish) / dt;
+                    bv = 0.6f * bv + 0.4f * (bar - lastBar) / dt;
+                  }
+                  lastFish = fish; lastBar = bar; then = seen = now;
+                  nextCast = now + 3000;
+                  press(fish - bar + 0.12f * (fv - bv) > 0);
+                }
+                SystemClock.sleep(15);
+              }
+              press(false);
+            }
+
+            void press(boolean down) { want = down; ui.post(this::step); }
+            void step() {
+              if (busy || (!want && stroke == null)) return;
+              Path p = new Path();
+              if (stroke == null) endX = tapX;
+              p.moveTo(endX, tapY);
+              endX = endX == tapX ? tapX + 1 : tapX;
+              p.lineTo(endX, tapY);
+              boolean more = want;
+              GestureDescription.StrokeDescription s = stroke == null
+                  ? new GestureDescription.StrokeDescription(p, 0, 40, more)
+                  : stroke.continueStroke(p, 0, 40, more);
+              stroke = more ? s : null;
+              busy = dispatchGesture(new GestureDescription.Builder().addStroke(s).build(), new GestureResultCallback() {
+                public void onCompleted(GestureDescription g) { busy = false; step(); }
+                public void onCancelled(GestureDescription g) { busy = false; stroke = null; }
+              }, null);
+              if (!busy) stroke = null;
+            }
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+            public boolean onUnbind(android.content.Intent i) { run = false; return false; }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Fisch Helper"
